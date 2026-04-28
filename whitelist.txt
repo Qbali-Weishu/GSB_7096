@@ -1,0 +1,10 @@
+# WiFi AP 白名单文件
+# 格式: BSSID,SSID (SSID可选，但推荐填写以检测SSID欺骗)
+# 以 # 开头的行是注释
+
+# 合法的办公网络AP
+00:11:22:33:44:55,Office-Network
+00:11:22:33:44:56,Office-Network-5G
+
+# 可以只填写BSSID（不推荐，因为无法检测SSID欺骗）
+# 11:22:33:44:55:66,Neighbor-WiFi
