@@ -14,6 +14,7 @@ import re
 import sys
 import random
 import platform
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, asdict
 from typing import List, Dict, Optional, Set, Tuple
@@ -135,7 +136,7 @@ class MacOSScanner(ScannerInterface):
                         if ap:
                             access_points.append(ap)
         except Exception as e:
-            print(f"使用airport扫描时出错: {e}")
+            print(f"使用airport扫描时出错: {e}", file=sys.stderr)
         
         return access_points
     
@@ -183,7 +184,7 @@ class MacOSScanner(ScannerInterface):
             if result.returncode == 0:
                 access_points = self._parse_system_profiler_output(result.stdout)
         except Exception as e:
-            print(f"使用system_profiler扫描时出错: {e}")
+            print(f"使用system_profiler扫描时出错: {e}", file=sys.stderr)
         
         return access_points
     
@@ -293,6 +294,7 @@ class LinuxScanner(ScannerInterface):
         self.interface = interface
         self.iw_available = self._check_iw_available()
         self.iwlist_available = self._check_iwlist_available()
+        self.has_permissions = self._check_permissions()
     
     def _check_iw_available(self) -> bool:
         """检查iw工具是否可用"""
@@ -320,6 +322,27 @@ class LinuxScanner(ScannerInterface):
         except Exception:
             return False
     
+    def _check_permissions(self) -> bool:
+        """检查是否有足够的权限进行WiFi扫描
+        
+        在Linux上，WiFi扫描通常需要root权限或特定的capabilities。
+        这里检查有效的用户ID是否为0（root）。
+        """
+        if hasattr(os, 'geteuid'):
+            return os.geteuid() == 0
+        return False
+    
+    def _show_permission_warning(self):
+        """显示权限警告"""
+        print("\n" + "!" * 80, file=sys.stderr)
+        print("⚠️  权限不足警告", file=sys.stderr)
+        print("!" * 80, file=sys.stderr)
+        print("WiFi扫描需要root权限才能正常工作。", file=sys.stderr)
+        print("当前没有足够的权限，扫描结果可能不完整或为空。", file=sys.stderr)
+        print("\n建议使用sudo运行:", file=sys.stderr)
+        print(f"  sudo python3 {sys.argv[0]} {' '.join(sys.argv[1:])}", file=sys.stderr)
+        print("!" * 80 + "\n", file=sys.stderr)
+    
     def scan(self, duration: int = 5) -> List[AccessPoint]:
         """执行WiFi扫描
         
@@ -328,12 +351,15 @@ class LinuxScanner(ScannerInterface):
         """
         access_points = []
         
+        if not self.has_permissions:
+            self._show_permission_warning()
+        
         if self.iw_available:
             access_points = self._scan_with_iw(duration)
         elif self.iwlist_available:
             access_points = self._scan_with_iwlist(duration)
         else:
-            print("错误: 未找到可用的WiFi扫描工具 (iw 或 iwlist)")
+            print("错误: 未找到可用的WiFi扫描工具 (iw 或 iwlist)", file=sys.stderr)
         
         return access_points
     
@@ -352,9 +378,9 @@ class LinuxScanner(ScannerInterface):
             if result.returncode == 0:
                 access_points = self._parse_iw_output(result.stdout)
             else:
-                print(f"iw扫描失败: {result.stderr}")
+                print(f"iw扫描失败: {result.stderr}", file=sys.stderr)
         except Exception as e:
-            print(f"使用iw扫描时出错: {e}")
+            print(f"使用iw扫描时出错: {e}", file=sys.stderr)
         
         return access_points
     
@@ -461,9 +487,9 @@ class LinuxScanner(ScannerInterface):
             if result.returncode == 0:
                 access_points = self._parse_iwlist_output(result.stdout)
             else:
-                print(f"iwlist扫描失败: {result.stderr}")
+                print(f"iwlist扫描失败: {result.stderr}", file=sys.stderr)
         except Exception as e:
-            print(f"使用iwlist扫描时出错: {e}")
+            print(f"使用iwlist扫描时出错: {e}", file=sys.stderr)
         
         return access_points
     
@@ -616,39 +642,62 @@ class MockScanner(ScannerInterface):
     def scan(self, duration: int = 5) -> List[AccessPoint]:
         """模拟扫描 - 更贴近真实扫描
         
+        扫描持续时间影响：
+        - < 2秒：只返回信号最强的前2个AP（快速扫描）
+        - 2-5秒：返回信号最强的前4个AP（正常扫描）
+        - 5-10秒：返回所有AP，但可能偶尔缺少1-2个信号弱的AP
+        - > 10秒：返回所有AP + 可能的隐藏AP（深度扫描）
+        
         特点：
         1. RSSI值有随机波动
-        2. 某些AP可能偶尔不出现
-        3. 扫描持续时间会影响结果的完整性
-        4. 可能偶尔出现新的AP
+        2. 扫描持续时间直接影响返回AP的数量（信号最强的优先返回）
+        3. 深度扫描可能发现隐藏AP
         """
         self.scan_count += 1
         access_points = []
         now = datetime.now().isoformat()
         
-        scan_quality = min(1.0, duration / 10.0)
-        
+        all_aps_with_rssi = []
         for ap_config in self.base_aps:
-            if random.random() <= ap_config['appearance_probability'] * scan_quality:
-                rssi = self._generate_rssi(ap_config['rssi_base'], ap_config['rssi_variance'])
-                
-                ap = AccessPoint(
-                    bssid=ap_config['bssid'],
-                    ssid=ap_config['ssid'],
-                    rssi=rssi,
-                    channel=ap_config['channel'],
-                    encryption=ap_config['encryption'],
-                    first_seen=now,
-                    last_seen=now
-                )
-                access_points.append(ap)
+            rssi = self._generate_rssi(ap_config['rssi_base'], ap_config['rssi_variance'])
+            all_aps_with_rssi.append((ap_config, rssi))
         
-        if random.random() < 0.1:
-            random_ap = self._generate_random_ap()
-            access_points.append(random_ap)
-            print(f"    [模拟] 偶然发现新AP: {random_ap.ssid} ({random_ap.bssid})")
+        all_aps_with_rssi.sort(key=lambda x: x[1], reverse=True)
         
-        print(f"    [模拟] 扫描持续 {duration} 秒，发现 {len(access_points)} 个AP（扫描质量: {scan_quality:.0%}）")
+        if duration < 2:
+            selected_aps = all_aps_with_rssi[:2]
+            scan_level = "快速扫描"
+        elif duration < 5:
+            selected_aps = all_aps_with_rssi[:4]
+            scan_level = "正常扫描"
+        elif duration < 10:
+            selected_aps = all_aps_with_rssi
+            if random.random() < 0.3 and len(selected_aps) > 2:
+                remove_count = random.randint(1, 2)
+                selected_aps = selected_aps[:-remove_count]
+            scan_level = "完整扫描"
+        else:
+            selected_aps = all_aps_with_rssi
+            scan_level = "深度扫描"
+            
+            if random.random() < 0.5:
+                random_ap = self._generate_random_ap()
+                access_points.append(random_ap)
+                print(f"    [模拟] 深度扫描发现隐藏AP: {random_ap.ssid} ({random_ap.bssid})", file=sys.stderr)
+        
+        for ap_config, rssi in selected_aps:
+            ap = AccessPoint(
+                bssid=ap_config['bssid'],
+                ssid=ap_config['ssid'],
+                rssi=rssi,
+                channel=ap_config['channel'],
+                encryption=ap_config['encryption'],
+                first_seen=now,
+                last_seen=now
+            )
+            access_points.append(ap)
+        
+        print(f"    [模拟] {scan_level}（持续 {duration} 秒），发现 {len(access_points)} 个AP", file=sys.stderr)
         
         return access_points
     
@@ -744,14 +793,14 @@ class WhitelistManager:
                             self.allowed_ssids.add(ssid)
                         else:
                             self.bssid_to_ssid[bssid] = None
-                            print(f"    [白名单] BSSID={bssid} 未指定SSID，跳过SSID验证")
+                            print(f"    [白名单] BSSID={bssid} 未指定SSID，跳过SSID验证", file=sys.stderr)
                     else:
-                        print(f"    [警告] 第 {line_number} 行: 无效的BSSID格式 '{bssid}'")
+                        print(f"    [警告] 第 {line_number} 行: 无效的BSSID格式 '{bssid}'", file=sys.stderr)
         
         except FileNotFoundError:
-            print(f"警告: 白名单文件 '{filepath}' 未找到")
+            print(f"警告: 白名单文件 '{filepath}' 未找到", file=sys.stderr)
         except Exception as e:
-            print(f"加载白名单时出错: {e}")
+            print(f"加载白名单时出错: {e}", file=sys.stderr)
     
     def is_allowed(self, ap: AccessPoint) -> Tuple[bool, Optional[str]]:
         """检查AP是否在白名单中
@@ -807,7 +856,7 @@ class AlertManager:
                  alert_threshold_high_rssi: int = -30,
                  alert_threshold_low_rssi: int = -90,
                  check_high_rssi: bool = True,
-                 check_low_rssi: bool = False):
+                 check_low_rssi: bool = True):
         """
         初始化告警管理器
         
@@ -815,7 +864,7 @@ class AlertManager:
             alert_threshold_high_rssi: 高信号强度告警阈值（dBm），超过此值视为过强
             alert_threshold_low_rssi: 低信号强度告警阈值（dBm），低于此值视为过弱
             check_high_rssi: 是否检测信号过强
-            check_low_rssi: 是否检测信号过弱
+            check_low_rssi: 是否检测信号过弱（默认启用）
         """
         self.alert_threshold_high_rssi = alert_threshold_high_rssi
         self.alert_threshold_low_rssi = alert_threshold_low_rssi
@@ -1136,7 +1185,7 @@ class WiFiAPDetector:
                  alert_threshold_high_rssi: int = -30,
                  alert_threshold_low_rssi: int = -90,
                  check_high_rssi: bool = True,
-                 check_low_rssi: bool = False):
+                 check_low_rssi: bool = True):
         
         self.interface = interface
         self.scan_duration = scan_duration
@@ -1152,7 +1201,7 @@ class WiFiAPDetector:
             elif system == "Linux":
                 self.scanner = LinuxScanner(interface)
             else:
-                print(f"警告: 不支持的操作系统 {system}，使用模拟模式")
+                print(f"警告: 不支持的操作系统 {system}，使用模拟模式", file=sys.stderr)
                 self.scanner = MockScanner(interface)
         
         self.whitelist_manager = WhitelistManager(whitelist_file)
@@ -1171,7 +1220,7 @@ class WiFiAPDetector:
         """执行单次扫描"""
         self.total_scans += 1
         
-        print(f"\n⏳ 开始第 {self.total_scans} 次扫描（持续 {self.scan_duration} 秒）...")
+        print(f"\n⏳ 开始第 {self.total_scans} 次扫描（持续 {self.scan_duration} 秒）...", file=sys.stderr)
         access_points = self.scanner.scan(duration=self.scan_duration)
         
         changes = self.change_detector.detect_changes(access_points)
@@ -1222,8 +1271,8 @@ class WiFiAPDetector:
         """执行周期性扫描"""
         scan_count = 0
         
-        print(f"开始周期性扫描，间隔: {interval}秒" + (f", 扫描次数: {count}" if count else " (无限循环)"))
-        print("按 Ctrl+C 停止扫描\n")
+        print(f"开始周期性扫描，间隔: {interval}秒" + (f", 扫描次数: {count}" if count else " (无限循环)"), file=sys.stderr)
+        print("按 Ctrl+C 停止扫描\n", file=sys.stderr)
         
         try:
             while count is None or scan_count < count:
@@ -1233,11 +1282,11 @@ class WiFiAPDetector:
                 self._output_result(result)
                 
                 if count is None or scan_count < count:
-                    print(f"\n⏱  等待 {interval} 秒后进行下一次扫描...")
+                    print(f"\n⏱  等待 {interval} 秒后进行下一次扫描...", file=sys.stderr)
                     time.sleep(interval)
         
         except KeyboardInterrupt:
-            print("\n扫描被用户中断")
+            print("\n扫描被用户中断", file=sys.stderr)
         
         self._output_final_summary()
     
@@ -1302,9 +1351,9 @@ class WiFiAPDetector:
                 last_seen=now
             )
             self.scanner.add_mock_ap(ap)
-            print(f"✅ 已添加测试AP: BSSID={bssid}, SSID={ssid}")
+            print(f"✅ 已添加测试AP: BSSID={bssid}, SSID={ssid}", file=sys.stderr)
         else:
-            print("⚠️  测试AP仅在模拟模式下有效，请使用 --mock 参数")
+            print("⚠️  测试AP仅在模拟模式下有效，请使用 --mock 参数", file=sys.stderr)
     
     def get_mock_scanner(self) -> Optional[MockScanner]:
         """获取模拟扫描器（如果使用的是模拟模式）"""
@@ -1332,8 +1381,9 @@ def main():
   # 添加测试AP用于测试未知设备检测
   python wifi_ap_detector.py --mock --whitelist whitelist.txt --add-test-ap "AA:BB:CC:DD:EE:FF,Evil-Hotspot,-40"
   
-  # 检测信号强度异常（同时检测过强和过弱）
-  python wifi_ap_detector.py --mock --whitelist whitelist.txt --check-high-rssi --check-low-rssi --high-rssi-threshold -30 --low-rssi-threshold -90
+  # 检测信号强度异常（过强和过弱检测默认都启用）
+  # 可以使用 --no-check-high-rssi 或 --no-check-low-rssi 禁用特定检测
+  python wifi_ap_detector.py --mock --whitelist whitelist.txt --high-rssi-threshold -30 --low-rssi-threshold -90
   
   # 白名单文件格式说明：
   # - 每行格式: BSSID[,SSID]
@@ -1357,14 +1407,15 @@ def main():
     
     parser.add_argument("--check-high-rssi", action="store_true", default=True, help="检测信号强度过强 (默认: 启用)")
     parser.add_argument("--no-check-high-rssi", action="store_true", help="不检测信号强度过强")
-    parser.add_argument("--check-low-rssi", action="store_true", default=False, help="检测信号强度过弱 (默认: 不启用)")
+    parser.add_argument("--check-low-rssi", action="store_true", default=True, help="检测信号强度过弱 (默认: 启用)")
+    parser.add_argument("--no-check-low-rssi", action="store_true", help="不检测信号强度过弱")
     parser.add_argument("--high-rssi-threshold", type=int, default=-30, help="高信号强度告警阈值（dBm），超过此值视为过强 (默认: -30)")
     parser.add_argument("--low-rssi-threshold", type=int, default=-90, help="低信号强度告警阈值（dBm），低于此值视为过弱 (默认: -90)")
     
     args = parser.parse_args()
     
     check_high_rssi = args.check_high_rssi and not args.no_check_high_rssi
-    check_low_rssi = args.check_low_rssi
+    check_low_rssi = args.check_low_rssi and not args.no_check_low_rssi
     
     detector = WiFiAPDetector(
         interface=args.interface,
